@@ -893,7 +893,7 @@ pub extern "C" fn frost_get_version(out_version: *mut *mut c_char) -> ErrorCode 
         return ERROR_NULL_POINTER;
     }
 
-    let version = "0.3.0-frost-real";
+    let version = "0.4.0-frost-real";
     match CString::new(version) {
         Ok(c_version) => {
             unsafe {
