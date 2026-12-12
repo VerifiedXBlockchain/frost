@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
+use std::io;
 use std::os::raw::c_char;
 use std::ptr;
 
 use frost_secp256k1_tr as frost;
 use rand::rngs::OsRng;
+use zeroize::{Zeroize, Zeroizing};
 
 // Type aliases for clarity
 type ErrorCode = i32;
@@ -18,15 +20,78 @@ const ERROR_CRYPTO_ERROR: ErrorCode = -4;
 const ERROR_INVALID_PARAMETER: ErrorCode = -5;
 /// `frost_sign_aggregate_identify`: one or more signature shares do not verify; their holders are named.
 const ERROR_INVALID_SIGNATURE_SHARE: ErrorCode = -6;
+/// `frost_sign_round1_nonces_bytes`: the caller's buffer is too small for the nonce; the length it needs is given.
+const ERROR_BUFFER_TOO_SMALL: ErrorCode = -7;
 
-/// Frees a string allocated by Rust and passed to C#
+/// Frees a string allocated by Rust and passed to C#. Its bytes are wiped first, terminator included: some of the
+/// strings this library returns hold secrets, and the allocator does not clear what it takes back.
 #[no_mangle]
 pub extern "C" fn frost_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
         unsafe {
-            let _ = CString::from_raw(ptr);
+            let mut bytes = CString::from_raw(ptr).into_bytes_with_nul();
+            bytes.zeroize();
         }
     }
+}
+
+/// The text of a secret while it is written out. It is wiped when dropped, and when it has to grow the bytes it
+/// leaves behind are wiped before they are released (a plain `Vec` or `String` hands them back as they are).
+struct SecretText(Vec<u8>);
+
+impl SecretText {
+    fn with_capacity(capacity: usize) -> Self {
+        SecretText(Vec::with_capacity(capacity))
+    }
+}
+
+impl io::Write for SecretText {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.0.capacity() - self.0.len() < buf.len() {
+            let needed = self.0.len() + buf.len();
+            let mut bigger = Vec::with_capacity(needed.max(self.0.capacity() * 2));
+            bigger.extend_from_slice(&self.0);
+            self.0.zeroize();
+            self.0 = bigger;
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for SecretText {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// A secret as JSON, in text that is wiped when dropped.
+fn secret_json<T: serde::Serialize>(value: &T) -> Result<SecretText, ErrorCode> {
+    let mut text = SecretText::with_capacity(1024);
+    serde_json::to_writer(&mut text, value).map_err(|_| ERROR_SERIALIZATION)?;
+    Ok(text)
+}
+
+/// A secret's text as a C string for the caller, to be given back to `frost_free_string`. The string is allocated at
+/// its final size, so nothing is moved (and left behind) on the way; the text it was copied from is wiped as it drops.
+fn secret_c_string(text: SecretText) -> Result<CString, ErrorCode> {
+    if text.0.contains(&0) {
+        return Err(ERROR_SERIALIZATION);
+    }
+    let mut bytes = Vec::with_capacity(text.0.len() + 1);
+    bytes.extend_from_slice(&text.0);
+    bytes.push(0);
+    CString::from_vec_with_nul(bytes).map_err(|_| ERROR_SERIALIZATION)
+}
+
+/// Wipes a secret C string that is not handed to the caller after all.
+fn wipe(secret: CString) {
+    let mut bytes = secret.into_bytes_with_nul();
+    bytes.zeroize();
 }
 
 /// DKG Round 1: Generate commitment
@@ -80,21 +145,24 @@ pub extern "C" fn frost_dkg_round1_generate(
         Err(_) => return ERROR_SERIALIZATION,
     };
 
-    let secret_json = match serde_json::to_string(&secret_package) {
-        Ok(json) => json,
-        Err(_) => return ERROR_SERIALIZATION,
+    let c_secret = match secret_json(&secret_package).and_then(secret_c_string) {
+        Ok(c) => c,
+        Err(code) => return code,
     };
 
     // Convert to C strings
-    match (CString::new(commitment_json), CString::new(secret_json)) {
-        (Ok(c_commitment), Ok(c_secret)) => {
+    match CString::new(commitment_json) {
+        Ok(c_commitment) => {
             unsafe {
                 *out_commitment = c_commitment.into_raw();
                 *out_secret_package = c_secret.into_raw();
             }
             SUCCESS
         }
-        _ => ERROR_SERIALIZATION,
+        Err(_) => {
+            wipe(c_secret);
+            ERROR_SERIALIZATION
+        }
     }
 }
 
@@ -153,28 +221,25 @@ pub extern "C" fn frost_dkg_round2_generate_shares(
         Err(_) => return ERROR_CRYPTO_ERROR,
     };
 
-    // Serialize outputs
-    let shares_json = match serde_json::to_string(&round2_packages) {
-        Ok(json) => json,
-        Err(_) => return ERROR_SERIALIZATION,
+    // Serialize outputs. Both are secret: each share is for one other participant only.
+    let c_shares = match secret_json(&round2_packages).and_then(secret_c_string) {
+        Ok(c) => c,
+        Err(code) => return code,
     };
 
-    let round2_secret_json = match serde_json::to_string(&round2_secret) {
-        Ok(json) => json,
-        Err(_) => return ERROR_SERIALIZATION,
-    };
-
-    // Convert to C strings
-    match (CString::new(shares_json), CString::new(round2_secret_json)) {
-        (Ok(c_shares), Ok(c_secret)) => {
-            unsafe {
-                *out_shares_json = c_shares.into_raw();
-                *out_round2_secret = c_secret.into_raw();
-            }
-            SUCCESS
+    let c_secret = match secret_json(&round2_secret).and_then(secret_c_string) {
+        Ok(c) => c,
+        Err(code) => {
+            wipe(c_shares);
+            return code;
         }
-        _ => ERROR_SERIALIZATION,
+    };
+
+    unsafe {
+        *out_shares_json = c_shares.into_raw();
+        *out_round2_secret = c_secret.into_raw();
     }
+    SUCCESS
 }
 
 /// DKG Round 3: Finalize DKG and compute group public key
@@ -265,23 +330,19 @@ pub extern "C" fn frost_dkg_round3_finalize(
     let group_pubkey_hex = hex::encode(pubkey_bytes);
 
     // Serialize key packages
-    let key_package_json = match serde_json::to_string(&key_package) {
-        Ok(json) => json,
-        Err(_) => return ERROR_SERIALIZATION,
-    };
-
     let pubkey_package_json = match serde_json::to_string(&pubkey_package) {
         Ok(json) => json,
         Err(_) => return ERROR_SERIALIZATION,
     };
 
+    let c_key = match secret_json(&key_package).and_then(secret_c_string) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+
     // Convert to C strings
-    match (
-        CString::new(group_pubkey_hex),
-        CString::new(key_package_json),
-        CString::new(pubkey_package_json),
-    ) {
-        (Ok(c_pubkey), Ok(c_key), Ok(c_pubkey_pkg)) => {
+    match (CString::new(group_pubkey_hex), CString::new(pubkey_package_json)) {
+        (Ok(c_pubkey), Ok(c_pubkey_pkg)) => {
             unsafe {
                 *out_group_pubkey = c_pubkey.into_raw();
                 *out_key_package = c_key.into_raw();
@@ -289,7 +350,10 @@ pub extern "C" fn frost_dkg_round3_finalize(
             }
             SUCCESS
         }
-        _ => ERROR_SERIALIZATION,
+        _ => {
+            wipe(c_key);
+            ERROR_SERIALIZATION
+        }
     }
 }
 
@@ -336,25 +400,93 @@ pub extern "C" fn frost_sign_round1_nonces(
         Err(_) => return ERROR_SERIALIZATION,
     };
 
-    let nonce_secret_json = match serde_json::to_string(&nonces) {
-        Ok(json) => json,
-        Err(_) => return ERROR_SERIALIZATION,
+    let c_secret = match secret_json(&nonces).and_then(secret_c_string) {
+        Ok(c) => c,
+        Err(code) => return code,
     };
 
     // Convert to C strings
-    match (
-        CString::new(nonce_commitment_json),
-        CString::new(nonce_secret_json),
-    ) {
-        (Ok(c_commitment), Ok(c_secret)) => {
+    match CString::new(nonce_commitment_json) {
+        Ok(c_commitment) => {
             unsafe {
                 *out_nonce_commitment = c_commitment.into_raw();
                 *out_nonce_secret = c_secret.into_raw();
             }
             SUCCESS
         }
-        _ => ERROR_SERIALIZATION,
+        Err(_) => {
+            wipe(c_secret);
+            ERROR_SERIALIZATION
+        }
     }
+}
+
+/// Signing Round 1, with the nonce secret as bytes in a buffer the caller owns
+///
+/// The nonce never crosses as text and is never in memory this library hands out: the caller can pin the buffer,
+/// pass it to `frost_sign_round2_signature_bytes`, and wipe it afterwards.
+///
+/// # Parameters
+/// - `key_package_json`: This participant's key package from DKG (JSON)
+/// - `out_nonce_commitment`: Output parameter for nonce commitment (JSON)
+/// - `nonce_buf`: Caller's buffer for the nonce secret (bytes, not text)
+/// - `nonce_buf_len`: Size of `nonce_buf`
+/// - `out_nonce_len`: Output parameter for the nonce's length in bytes
+///
+/// # Returns
+/// - 0 on success
+/// - `ERROR_BUFFER_TOO_SMALL` (-7) when `nonce_buf_len` is too small: `out_nonce_len` holds the length needed, nothing
+///   else is written, and the nonce made for this call is discarded
+/// - Negative error code on failure
+#[no_mangle]
+pub extern "C" fn frost_sign_round1_nonces_bytes(
+    key_package_json: *const c_char,
+    out_nonce_commitment: *mut *mut c_char,
+    nonce_buf: *mut u8,
+    nonce_buf_len: usize,
+    out_nonce_len: *mut usize,
+) -> ErrorCode {
+    if key_package_json.is_null() || out_nonce_commitment.is_null() || nonce_buf.is_null() || out_nonce_len.is_null() {
+        return ERROR_NULL_POINTER;
+    }
+
+    let key_str = unsafe {
+        match CStr::from_ptr(key_package_json).to_str() {
+            Ok(s) => s,
+            Err(_) => return ERROR_INVALID_UTF8,
+        }
+    };
+
+    let key_package: frost::keys::KeyPackage = match serde_json::from_str(key_str) {
+        Ok(pkg) => pkg,
+        Err(_) => return ERROR_SERIALIZATION,
+    };
+
+    let (nonces, commitments) = frost::round1::commit(key_package.signing_share(), &mut OsRng);
+
+    let nonce_bytes = match nonces.serialize() {
+        Ok(bytes) => Zeroizing::new(bytes),
+        Err(_) => return ERROR_SERIALIZATION,
+    };
+
+    if nonce_bytes.len() > nonce_buf_len {
+        unsafe {
+            *out_nonce_len = nonce_bytes.len();
+        }
+        return ERROR_BUFFER_TOO_SMALL;
+    }
+
+    let c_commitment = match serde_json::to_string(&commitments).map(CString::new) {
+        Ok(Ok(c)) => c,
+        _ => return ERROR_SERIALIZATION,
+    };
+
+    unsafe {
+        ptr::copy_nonoverlapping(nonce_bytes.as_ptr(), nonce_buf, nonce_bytes.len());
+        *out_nonce_len = nonce_bytes.len();
+        *out_nonce_commitment = c_commitment.into_raw();
+    }
+    SUCCESS
 }
 
 /// Signing Round 2: Generate signature share
@@ -401,6 +533,70 @@ pub extern "C" fn frost_sign_round2_signature(
         }
     };
 
+    // The nonce and, below, the key package wipe themselves when they are dropped, on every way out.
+    let nonces: frost::round1::SigningNonces = match serde_json::from_str(nonce_str) {
+        Ok(n) => n,
+        Err(_) => return ERROR_SERIALIZATION,
+    };
+
+    sign_round2(key_str, &nonces, nonce_commitments_json, message_hash_hex, out_signature_share)
+}
+
+/// Signing Round 2, with the nonce secret as the bytes `frost_sign_round1_nonces_bytes` gave
+///
+/// # Parameters
+/// - `key_package_json`: This participant's key package from DKG (JSON)
+/// - `nonce`: Nonce secret from Round 1 (bytes); the caller wipes it after this call
+/// - `nonce_len`: Length of `nonce`
+/// - `nonce_commitments_json`: All nonce commitments from participants (JSON object)
+/// - `message_hash_hex`: Message hash to sign (32 bytes as hex string)
+/// - `out_signature_share`: Output parameter for signature share (JSON)
+///
+/// # Returns
+/// - 0 on success
+/// - Negative error code on failure
+#[no_mangle]
+pub extern "C" fn frost_sign_round2_signature_bytes(
+    key_package_json: *const c_char,
+    nonce: *const u8,
+    nonce_len: usize,
+    nonce_commitments_json: *const c_char,
+    message_hash_hex: *const c_char,
+    out_signature_share: *mut *mut c_char,
+) -> ErrorCode {
+    if key_package_json.is_null()
+        || nonce.is_null()
+        || nonce_commitments_json.is_null()
+        || message_hash_hex.is_null()
+        || out_signature_share.is_null()
+    {
+        return ERROR_NULL_POINTER;
+    }
+
+    let key_str = unsafe {
+        match CStr::from_ptr(key_package_json).to_str() {
+            Ok(s) => s,
+            Err(_) => return ERROR_INVALID_UTF8,
+        }
+    };
+
+    let nonce_bytes = unsafe { std::slice::from_raw_parts(nonce, nonce_len) };
+    let nonces = match frost::round1::SigningNonces::deserialize(nonce_bytes) {
+        Ok(n) => n,
+        Err(_) => return ERROR_SERIALIZATION,
+    };
+
+    sign_round2(key_str, &nonces, nonce_commitments_json, message_hash_hex, out_signature_share)
+}
+
+/// The rest of Signing Round 2 once the nonce is read. The pointers are checked by the callers.
+fn sign_round2(
+    key_str: &str,
+    nonces: &frost::round1::SigningNonces,
+    nonce_commitments_json: *const c_char,
+    message_hash_hex: *const c_char,
+    out_signature_share: *mut *mut c_char,
+) -> ErrorCode {
     let commitments_str = unsafe {
         match CStr::from_ptr(nonce_commitments_json).to_str() {
             Ok(s) => s,
@@ -418,11 +614,6 @@ pub extern "C" fn frost_sign_round2_signature(
     // Deserialize
     let key_package: frost::keys::KeyPackage = match serde_json::from_str(key_str) {
         Ok(pkg) => pkg,
-        Err(_) => return ERROR_SERIALIZATION,
-    };
-
-    let nonces: frost::round1::SigningNonces = match serde_json::from_str(nonce_str) {
-        Ok(n) => n,
         Err(_) => return ERROR_SERIALIZATION,
     };
 
@@ -449,7 +640,7 @@ pub extern "C" fn frost_sign_round2_signature(
     // The key_package already has one BIP-341 tweak from post_dkg.
     // The current DeriveTaprootAddress (FIND-024) uses the FROST group key directly
     // (no additional tweak), so regular sign() is correct.
-    let signature_share = match frost::round2::sign(&signing_package, &nonces, &key_package) {
+    let signature_share = match frost::round2::sign(&signing_package, nonces, &key_package) {
         Ok(share) => share,
         Err(_) => return ERROR_CRYPTO_ERROR,
     };
@@ -748,6 +939,150 @@ mod tests {
             frost_free_string(commitment_ptr);
             frost_free_string(secret_ptr);
         }
+    }
+
+    fn dealer_keys() -> (Vec<(frost::Identifier, frost::keys::KeyPackage)>, frost::keys::PublicKeyPackage) {
+        let (shares, pubkeys) =
+            frost::keys::generate_with_dealer(3, 2, frost::keys::IdentifierList::Default, &mut OsRng).unwrap();
+        let keys = shares
+            .into_iter()
+            .map(|(id, s)| (id, frost::keys::KeyPackage::try_from(s).unwrap()))
+            .collect();
+        (keys, pubkeys)
+    }
+
+    fn c(v: String) -> CString {
+        CString::new(v).unwrap()
+    }
+
+    fn take(p: *mut c_char) -> String {
+        assert!(!p.is_null());
+        let s = unsafe { CStr::from_ptr(p).to_str().unwrap().to_owned() };
+        frost_free_string(p);
+        s
+    }
+
+    #[test]
+    fn secret_text_keeps_what_is_written_as_it_grows() {
+        use std::io::Write;
+        let mut text = SecretText::with_capacity(4);
+        let mut expected = Vec::new();
+        for i in 0..200u8 {
+            let chunk = vec![b'a' + (i % 26); (i as usize % 7) + 1];
+            text.write_all(&chunk).unwrap();
+            expected.extend_from_slice(&chunk);
+        }
+        assert_eq!(text.0, expected);
+        let c_string = secret_c_string(text).unwrap();
+        assert_eq!(c_string.as_bytes(), &expected[..]);
+        wipe(c_string);
+    }
+
+    #[test]
+    fn a_secret_with_a_zero_byte_is_not_made_a_string() {
+        use std::io::Write;
+        let mut text = SecretText::with_capacity(8);
+        text.write_all(b"ab\0cd").unwrap();
+        assert_eq!(secret_c_string(text).unwrap_err(), ERROR_SERIALIZATION);
+    }
+
+    /// The secret outputs read as they did: what DKG and Round 1 return parses back into the library's own types.
+    #[test]
+    fn secret_outputs_are_the_same_json() {
+        let mut commitment_ptr: *mut c_char = ptr::null_mut();
+        let mut secret_ptr: *mut c_char = ptr::null_mut();
+        assert_eq!(frost_dkg_round1_generate(1, 3, 2, &mut commitment_ptr, &mut secret_ptr), SUCCESS);
+        let _: frost::keys::dkg::round1::Package = serde_json::from_str(&take(commitment_ptr)).unwrap();
+        let _: frost::keys::dkg::round1::SecretPackage = serde_json::from_str(&take(secret_ptr)).unwrap();
+
+        let (keys, _) = dealer_keys();
+        let key_json = c(serde_json::to_string(&keys[0].1).unwrap());
+        let mut nonce_commitment_ptr: *mut c_char = ptr::null_mut();
+        let mut nonce_ptr: *mut c_char = ptr::null_mut();
+        assert_eq!(frost_sign_round1_nonces(key_json.as_ptr(), &mut nonce_commitment_ptr, &mut nonce_ptr), SUCCESS);
+        let _: frost::round1::SigningCommitments = serde_json::from_str(&take(nonce_commitment_ptr)).unwrap();
+        let _: frost::round1::SigningNonces = serde_json::from_str(&take(nonce_ptr)).unwrap();
+    }
+
+    /// A caller may overwrite a returned string in place, keeping its terminator, before giving it back.
+    #[test]
+    fn a_string_overwritten_by_the_caller_is_freed() {
+        let (keys, _) = dealer_keys();
+        let key_json = c(serde_json::to_string(&keys[0].1).unwrap());
+        let mut commitment_ptr: *mut c_char = ptr::null_mut();
+        let mut nonce_ptr: *mut c_char = ptr::null_mut();
+        assert_eq!(frost_sign_round1_nonces(key_json.as_ptr(), &mut commitment_ptr, &mut nonce_ptr), SUCCESS);
+        unsafe {
+            let length = CStr::from_ptr(nonce_ptr).to_bytes().len();
+            ptr::write_bytes(nonce_ptr as *mut u8, 0x20, length);
+        }
+        frost_free_string(nonce_ptr);
+        frost_free_string(commitment_ptr);
+        frost_free_string(ptr::null_mut());
+    }
+
+    /// A 2-of-3 signature made with the nonces as bytes in the caller's buffers verifies under the group key.
+    #[test]
+    fn signing_with_nonces_as_bytes_makes_a_valid_signature() {
+        let (keys, pubkeys) = dealer_keys();
+        let message = [9u8; 32];
+        let message_hex = c(hex::encode(message));
+        let signers = &keys[..2];
+        let mut nonce_bufs = vec![[0u8; 256]; signers.len()];
+        let mut nonce_lens = vec![0usize; signers.len()];
+        let mut commitments = BTreeMap::new();
+        for (i, (id, key)) in signers.iter().enumerate() {
+            let key_json = c(serde_json::to_string(key).unwrap());
+            let mut commitment_ptr: *mut c_char = ptr::null_mut();
+            let code = frost_sign_round1_nonces_bytes(
+                key_json.as_ptr(), &mut commitment_ptr, nonce_bufs[i].as_mut_ptr(), nonce_bufs[i].len(), &mut nonce_lens[i]);
+            assert_eq!(code, SUCCESS);
+            assert!(nonce_lens[i] > 0 && nonce_lens[i] <= nonce_bufs[i].len());
+            let commitment: frost::round1::SigningCommitments = serde_json::from_str(&take(commitment_ptr)).unwrap();
+            commitments.insert(*id, commitment);
+        }
+        let commitments_json = c(serde_json::to_string(&commitments).unwrap());
+        let mut sig_shares = BTreeMap::new();
+        for (i, (id, key)) in signers.iter().enumerate() {
+            let key_json = c(serde_json::to_string(key).unwrap());
+            let mut share_ptr: *mut c_char = ptr::null_mut();
+            let code = frost_sign_round2_signature_bytes(
+                key_json.as_ptr(), nonce_bufs[i].as_ptr(), nonce_lens[i], commitments_json.as_ptr(), message_hex.as_ptr(), &mut share_ptr);
+            assert_eq!(code, SUCCESS);
+            let share: frost::round2::SignatureShare = serde_json::from_str(&take(share_ptr)).unwrap();
+            sig_shares.insert(*id, share);
+        }
+        let package = frost::SigningPackage::new(commitments, &message);
+        let signature = frost::aggregate(&package, &sig_shares, &pubkeys).unwrap();
+        assert!(pubkeys.verifying_key().verify(&message, &signature).is_ok());
+    }
+
+    #[test]
+    fn a_nonce_buffer_too_small_is_refused_with_the_length_needed() {
+        let (keys, _) = dealer_keys();
+        let key_json = c(serde_json::to_string(&keys[0].1).unwrap());
+        let mut small = [0u8; 8];
+        let mut needed = 0usize;
+        let mut commitment_ptr: *mut c_char = ptr::null_mut();
+        let code = frost_sign_round1_nonces_bytes(key_json.as_ptr(), &mut commitment_ptr, small.as_mut_ptr(), small.len(), &mut needed);
+        assert_eq!(code, ERROR_BUFFER_TOO_SMALL);
+        assert!(needed > small.len());
+        assert!(commitment_ptr.is_null());
+        assert_eq!(small, [0u8; 8]);
+    }
+
+    #[test]
+    fn nonce_bytes_that_are_not_a_nonce_are_refused() {
+        let (keys, _) = dealer_keys();
+        let key_json = c(serde_json::to_string(&keys[0].1).unwrap());
+        let junk = [0xffu8; 40];
+        let commitments_json = c("{}".to_string());
+        let message_hex = c(hex::encode([1u8; 32]));
+        let mut share_ptr: *mut c_char = ptr::null_mut();
+        let code = frost_sign_round2_signature_bytes(
+            key_json.as_ptr(), junk.as_ptr(), junk.len(), commitments_json.as_ptr(), message_hex.as_ptr(), &mut share_ptr);
+        assert_eq!(code, ERROR_SERIALIZATION);
+        assert!(share_ptr.is_null());
     }
 
     /// Signs with a 2-of-3 dealer key. `swap` replaces the share of the given signers with another signer's share:
