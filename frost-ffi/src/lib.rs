@@ -30,9 +30,17 @@ pub extern "C" fn frost_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
         unsafe {
             let mut bytes = CString::from_raw(ptr).into_bytes_with_nul();
-            bytes.zeroize();
+            wipe_bytes(&mut bytes);
         }
     }
+}
+
+/// Wipes every byte `bytes` owns, its spare capacity included, and leaves it empty. Every buffer of a secret this
+/// library releases goes through here.
+fn wipe_bytes(bytes: &mut Vec<u8>) {
+    bytes.zeroize();
+    #[cfg(test)]
+    tests::note_wiped(bytes);
 }
 
 /// The text of a secret while it is written out. It is wiped when dropped, and when it has to grow the bytes it
@@ -51,7 +59,7 @@ impl io::Write for SecretText {
             let needed = self.0.len() + buf.len();
             let mut bigger = Vec::with_capacity(needed.max(self.0.capacity() * 2));
             bigger.extend_from_slice(&self.0);
-            self.0.zeroize();
+            wipe_bytes(&mut self.0);
             self.0 = bigger;
         }
         self.0.extend_from_slice(buf);
@@ -65,7 +73,7 @@ impl io::Write for SecretText {
 
 impl Drop for SecretText {
     fn drop(&mut self) {
-        self.0.zeroize();
+        wipe_bytes(&mut self.0);
     }
 }
 
@@ -91,7 +99,7 @@ fn secret_c_string(text: SecretText) -> Result<CString, ErrorCode> {
 /// Wipes a secret C string that is not handed to the caller after all.
 fn wipe(secret: CString) {
     let mut bytes = secret.into_bytes_with_nul();
-    bytes.zeroize();
+    wipe_bytes(&mut bytes);
 }
 
 /// DKG Round 1: Generate commitment
@@ -900,6 +908,99 @@ pub extern "C" fn frost_get_version(out_version: *mut *mut c_char) -> ErrorCode 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// The buffers wiped on this thread, each as (bytes it owned, whether all of them read zero once wiped).
+        static WIPED: RefCell<Vec<(usize, bool)>> = RefCell::new(Vec::new());
+    }
+
+    /// Called by `wipe_bytes` after it has wiped and before the buffer is released: reads the bytes it still owns.
+    pub(super) fn note_wiped(bytes: &Vec<u8>) {
+        let owned = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.capacity()) };
+        let clean = bytes.is_empty() && owned.iter().all(|b| *b == 0);
+        WIPED.with(|w| w.borrow_mut().push((bytes.capacity(), clean)));
+    }
+
+    fn wiped_since<T>(work: impl FnOnce() -> T) -> (T, Vec<(usize, bool)>) {
+        WIPED.with(|w| w.borrow_mut().clear());
+        let result = work();
+        (result, WIPED.with(|w| w.borrow_mut().drain(..).collect()))
+    }
+
+    #[test]
+    fn text_a_secret_outgrows_is_wiped_before_it_is_released() {
+        use std::io::Write;
+        let (text, wiped) = wiped_since(|| {
+            let mut text = SecretText::with_capacity(4);
+            text.write_all(b"abcd").unwrap();
+            text.write_all(b"efgh").unwrap(); // outgrows 4
+            text.write_all(b"ijklmnopq").unwrap(); // outgrows 8
+            text
+        });
+        assert_eq!(wiped, vec![(4, true), (8, true)]);
+        assert_eq!(text.0, b"abcdefghijklmnopq");
+    }
+
+    #[test]
+    fn a_secret_text_is_wiped_when_dropped() {
+        use std::io::Write;
+        let (_, wiped) = wiped_since(|| {
+            let mut text = SecretText::with_capacity(16);
+            text.write_all(b"secret").unwrap();
+        });
+        assert_eq!(wiped, vec![(16, true)]);
+    }
+
+    #[test]
+    fn a_secret_string_is_wiped_with_the_text_it_was_copied_from() {
+        use std::io::Write;
+        let (c_string, wiped) = wiped_since(|| {
+            let mut text = SecretText::with_capacity(16);
+            text.write_all(b"secret").unwrap();
+            secret_c_string(text).unwrap()
+        });
+        assert_eq!(wiped, vec![(16, true)]); // the text; the string is still held
+        let (_, wiped) = wiped_since(|| wipe(c_string));
+        assert_eq!(wiped, vec![(7, true)]);
+    }
+
+    #[test]
+    fn a_freed_string_is_wiped_whole_terminator_included() {
+        let (keys, _) = dealer_keys();
+        let key_json = c(serde_json::to_string(&keys[0].1).unwrap());
+        let mut commitment_ptr: *mut c_char = ptr::null_mut();
+        let mut nonce_ptr: *mut c_char = ptr::null_mut();
+        assert_eq!(frost_sign_round1_nonces(key_json.as_ptr(), &mut commitment_ptr, &mut nonce_ptr), SUCCESS);
+        let length = unsafe { CStr::from_ptr(nonce_ptr).to_bytes().len() };
+        let (_, wiped) = wiped_since(|| frost_free_string(nonce_ptr));
+        assert_eq!(wiped, vec![(length + 1, true)]);
+        let (_, wiped) = wiped_since(|| frost_free_string(ptr::null_mut()));
+        assert!(wiped.is_empty());
+        frost_free_string(commitment_ptr);
+    }
+
+    /// Every secret a call hands out was written in text that is wiped: nothing of it is left in a released buffer.
+    #[test]
+    fn the_secret_outputs_leave_only_wiped_text_behind() {
+        let mut commitment_ptr: *mut c_char = ptr::null_mut();
+        let mut secret_ptr: *mut c_char = ptr::null_mut();
+        let (code, wiped) = wiped_since(|| frost_dkg_round1_generate(1, 3, 2, &mut commitment_ptr, &mut secret_ptr));
+        assert_eq!(code, SUCCESS);
+        assert!(!wiped.is_empty() && wiped.iter().all(|(_, clean)| *clean), "{wiped:?}");
+        frost_free_string(commitment_ptr);
+        frost_free_string(secret_ptr);
+
+        let (keys, _) = dealer_keys();
+        let key_json = c(serde_json::to_string(&keys[0].1).unwrap());
+        let mut nonce_commitment_ptr: *mut c_char = ptr::null_mut();
+        let mut nonce_ptr: *mut c_char = ptr::null_mut();
+        let (code, wiped) = wiped_since(|| frost_sign_round1_nonces(key_json.as_ptr(), &mut nonce_commitment_ptr, &mut nonce_ptr));
+        assert_eq!(code, SUCCESS);
+        assert!(!wiped.is_empty() && wiped.iter().all(|(_, clean)| *clean), "{wiped:?}");
+        frost_free_string(nonce_commitment_ptr);
+        frost_free_string(nonce_ptr);
+    }
 
     #[test]
     fn test_version() {
